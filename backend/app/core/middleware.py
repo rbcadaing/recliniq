@@ -13,6 +13,8 @@ REQUEST_ID_HEADER = "X-Request-ID"
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._\-]{1,128}$")
 
 request_id_ctx: ContextVar[str | None] = ContextVar("request_id", default=None)
+# The signed-in user of the current request, for audit attribution. Set by authentication.
+actor_id_ctx: ContextVar[uuid.UUID | None] = ContextVar("actor_id", default=None)
 
 logger = structlog.get_logger("app.access")
 
@@ -43,6 +45,7 @@ class RequestContextMiddleware:
 
         scope.setdefault("state", {})["request_id"] = request_id
         token = request_id_ctx.set(request_id)
+        actor_token = actor_id_ctx.set(None)
         structlog.contextvars.bind_contextvars(request_id=request_id)
 
         status_code = 500
@@ -66,6 +69,7 @@ class RequestContextMiddleware:
                 duration_ms=round((time.perf_counter() - start) * 1000, 2),
             )
             structlog.contextvars.unbind_contextvars("request_id")
+            actor_id_ctx.reset(actor_token)
             request_id_ctx.reset(token)
 
 

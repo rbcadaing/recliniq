@@ -25,6 +25,7 @@ from app.application.accounts.ports import (
     TokenRepository,
     UserRepository,
 )
+from app.application.audit.ports import AuditContext
 from app.domain.accounts.entities import DoctorProfile, User, VerificationToken
 from app.domain.accounts.values import Role
 from app.domain.errors import (
@@ -108,12 +109,14 @@ class _AccountService:
         limiter: RateLimiter,
         clock: Clock,
         settings: AccountSettings,
+        audit: AuditContext,
     ) -> None:
         self._users = users
         self._tokens = tokens
         self._limiter = limiter
         self._clock = clock
         self._settings = settings
+        self._audit = audit
 
     async def _enforce_rate_limit(
         self, action: str, *, client_ip: str, email: str, per_ip: int, per_email: int
@@ -156,9 +159,15 @@ class SignUpDoctor(_AccountService):
         limiter: RateLimiter,
         clock: Clock,
         settings: AccountSettings,
+        audit: AuditContext,
     ) -> None:
         super().__init__(
-            users=users, tokens=tokens, limiter=limiter, clock=clock, settings=settings
+            users=users,
+            tokens=tokens,
+            limiter=limiter,
+            clock=clock,
+            settings=settings,
+            audit=audit,
         )
         self._specializations = specializations
         self._hasher = hasher
@@ -231,6 +240,7 @@ class ConfirmEmail(_AccountService):
         user = await self._users.find(stored.user_id)
         if user is None:
             raise InvalidTokenError
+        await self._audit.bind_actor(user.id)  # the emailed link proved who is acting
         await self._tokens.mark_used(stored.id, now)
         if not user.is_email_verified:
             await self._users.mark_email_verified(user.id, now)

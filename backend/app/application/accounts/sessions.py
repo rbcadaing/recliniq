@@ -18,6 +18,7 @@ from app.application.accounts.ports import (
     UserRepository,
 )
 from app.application.accounts.services import enforce_rate_limit, hash_token
+from app.application.audit.ports import AuditContext
 from app.domain.accounts.entities import RefreshToken, User, VerificationToken
 from app.domain.errors import (
     DomainValidationError,
@@ -62,12 +63,14 @@ class _SessionService:
         issuer: TokenIssuer,
         clock: Clock,
         settings: SessionSettings,
+        audit: AuditContext,
     ) -> None:
         self._users = users
         self._refresh_tokens = refresh_tokens
         self._issuer = issuer
         self._clock = clock
         self._settings = settings
+        self._audit = audit
 
     async def _issue(
         self, user: User, *, family_id: uuid.UUID | None = None, expires_at: datetime | None = None
@@ -107,6 +110,7 @@ class Login(_SessionService):
         issuer: TokenIssuer,
         clock: Clock,
         settings: SessionSettings,
+        audit: AuditContext,
     ) -> None:
         super().__init__(
             users=users,
@@ -114,6 +118,7 @@ class Login(_SessionService):
             issuer=issuer,
             clock=clock,
             settings=settings,
+            audit=audit,
         )
         self._hasher = hasher
         self._limiter = limiter
@@ -143,6 +148,7 @@ class Login(_SessionService):
             raise InvalidCredentialsError
         if not user.is_email_verified:
             raise EmailNotVerifiedError  # only reachable with the correct password
+        await self._audit.bind_actor(user.id)  # the password proved who is acting
         if self._hasher.needs_rehash(user.password_hash):
             await self._users.update_password(user.id, await self._hasher.hash(password))
         return await self._issue(user)
@@ -171,19 +177,26 @@ class RefreshSession(_SessionService):
         if user is None or not user.is_email_verified:
             await self._refresh_tokens.revoke_family(stored.family_id, now)
             return RefreshRejected()
+        # Only a valid, unused token proves the user. Revocations above stay unattributed:
+        # whoever presented a reused token may not be its owner.
+        await self._audit.bind_actor(user.id)
         await self._refresh_tokens.mark_used(stored.id, now)
         return await self._issue(user, family_id=stored.family_id, expires_at=stored.expires_at)
 
 
 class Logout:
-    def __init__(self, *, refresh_tokens: RefreshTokenRepository, clock: Clock) -> None:
+    def __init__(
+        self, *, refresh_tokens: RefreshTokenRepository, clock: Clock, audit: AuditContext
+    ) -> None:
         self._refresh_tokens = refresh_tokens
         self._clock = clock
+        self._audit = audit
 
     async def __call__(self, refresh_token: str) -> None:
         """Revoke the token's session. Unknown or already-revoked tokens are fine (idempotent)."""
         stored = await self._refresh_tokens.find_by_hash(hash_token(refresh_token))
         if stored is not None:
+            await self._audit.bind_actor(stored.user_id)  # the token holder acts as its user
             await self._refresh_tokens.revoke_family(stored.family_id, self._clock.now())
 
 
@@ -247,12 +260,14 @@ class ResetPassword:
         refresh_tokens: RefreshTokenRepository,
         hasher: PasswordHasher,
         clock: Clock,
+        audit: AuditContext,
     ) -> None:
         self._users = users
         self._reset_tokens = reset_tokens
         self._refresh_tokens = refresh_tokens
         self._hasher = hasher
         self._clock = clock
+        self._audit = audit
 
     async def __call__(self, token: str, new_password: str) -> None:
         """The request schema already enforced the password policy (length, common list)."""
@@ -270,6 +285,7 @@ class ResetPassword:
                 details=[{"field": "new_password", "message": "Must not be your email address."}]
             )
 
+        await self._audit.bind_actor(user.id)  # the emailed link proved who is acting
         await self._users.update_password(user.id, await self._hasher.hash(new_password))
         await self._reset_tokens.mark_used(stored.id, now)
         await self._reset_tokens.invalidate_unused(user.id)

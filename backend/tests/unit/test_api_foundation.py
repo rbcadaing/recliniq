@@ -1,12 +1,14 @@
 """Request IDs, error envelope, CORS, and OpenAPI behaviour."""
 
 import logging
+import uuid
 
 import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
 from pydantic import BaseModel
 
+from app.core.middleware import actor_id_ctx
 from app.domain.errors import ConflictError, NotFoundError
 
 
@@ -197,3 +199,17 @@ async def test_openapi_documents_session_endpoints(client: AsyncClient) -> None:
     assert scheme == {**scheme, "type": "http", "scheme": "bearer"}
     # Public endpoints don't require a token.
     assert "security" not in paths["/api/v1/auth/login"]["post"]
+
+
+async def test_actor_does_not_leak_between_requests(app: FastAPI, client: AsyncClient) -> None:
+    @app.get("/api/v1/_test/actor")
+    async def actor() -> dict[str, str | None]:
+        seen = actor_id_ctx.get()
+        actor_id_ctx.set(uuid.uuid4())
+        return {"seen": None if seen is None else str(seen)}
+
+    first = await client.get("/api/v1/_test/actor")
+    second = await client.get("/api/v1/_test/actor")
+
+    assert first.json() == {"seen": None}
+    assert second.json() == {"seen": None}

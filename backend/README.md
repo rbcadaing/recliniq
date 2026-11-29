@@ -60,10 +60,12 @@ Rows are never physically deleted (US-00.2). Deleting a record sets `deleted_at`
 - **Deleted rows are hidden by default.** Every ORM `SELECT` gets `deleted_at IS NULL` for soft-deletable models, including joins and relationship loads. To see deleted rows, opt out per statement with `.execution_options(include_deleted=True)`. Raw `text()` queries bypass the filter.
 - **Use `SoftDeleteRepository`** (`app/infrastructure/db/repository.py`) as the base for feature repositories: `get(id, include_deleted=False)`, `list_deleted()`, `soft_delete(entity, actor_id)`, and `restore(entity)`. Both `soft_delete` and `restore` are idempotent. `get` uses a `SELECT` rather than `session.get`, so it doesn't return an entity that was soft-deleted earlier in the same session.
 - **Hard deletes fail.** `session.delete(entity)` and bulk `delete(Model)` raise `HardDeleteForbiddenError`, which surfaces as a 500 response. A database trigger also rejects raw `DELETE`s.
-- **New table migrations must protect the table:**
+- **New table migrations must protect and audit the table** (auditing is covered under [Audit trail](#audit-trail)):
   ```python
   from app.infrastructure.db.migration_helpers import (
+      audit_table,
       protect_from_hard_delete,
+      unaudit_table,
       unprotect_from_hard_delete,
   )
 
@@ -71,13 +73,15 @@ Rows are never physically deleted (US-00.2). Deleting a record sets `deleted_at`
   def upgrade() -> None:
       op.create_table("things", ...)
       protect_from_hard_delete("things")
+      audit_table("things", subject_column="patient_id")
 
 
   def downgrade() -> None:
+      unaudit_table("things")
       unprotect_from_hard_delete("things")
       op.drop_table("things")
   ```
-  An integration test fails if a soft-deletable table has no trigger.
+  Integration tests fail if a soft-deletable table is missing either trigger.
 - **Uniqueness:** use `soft_unique_index("uq_things_code_active", "code")` in `__table_args__` instead of `unique=True` or `UniqueConstraint`, so deleted rows don't block new ones. Upserts must repeat the predicate: `ON CONFLICT (code) WHERE deleted_at IS NULL`.
 - **No automatic cascade.** Soft-deleting a parent leaves its children untouched. If a feature needs a cascade, its service soft-deletes the children explicitly.
 - **Maintenance override** (for operators only; app code never sets it): inside a transaction, run `SET LOCAL recliniq.allow_hard_delete = 'on'` before the `DELETE`.
@@ -111,3 +115,32 @@ presentation/api/v1/      auth.py, specializations.py; wiring in presentation/de
 - **Auth dependency:** use `CurrentUserDep` (`app/presentation/security.py`) on protected routes. It decodes the bearer token and **reloads the user**, so deleted accounts are rejected immediately. Failures are `401 not_authenticated` with `WWW-Authenticate: Bearer`. Swagger's **Authorize** button accepts an access token.
 - Login runs one Argon2 verify on every path, using a dummy hash for unknown emails. `email_not_verified` (403) is returned only after a correct password. Hashes are upgraded on login when the Argon2 parameters change.
 - Password-reset and verification tokens share `_SingleUseTokenRepository`. Superseded tokens are soft-deleted.
+
+## Audit trail
+
+Every create, update, soft delete, and restore of an audited row, and every recorded view, lands in the append-only `audit_logs` table (US-00.3). Each entry holds the actor, action, entity type (the table name) and id, subject (the user the data is about, which is the "patient" filter), changed fields with old and new values, time, and request ID.
+
+- **Writes are captured by the database.** The `audit_row_change()` trigger runs after every `INSERT`/`UPDATE` on an audited table, so ORM unit-of-work writes, bulk `update()` statements, and raw SQL are all recorded in the same transaction. If the change rolls back, so does its entry.
+  - `created_at`/`updated_at` are ignored, and an update that changes nothing else writes no entry.
+  - `deleted_at` going null → set is `soft_delete`, set → null is `restore`, anything else is `update`.
+  - Feature code needs no audit calls for writes.
+- **Every soft-deletable table must be audited.** In its migration, call `audit_table(table, id_column="id", subject_column=..., redact=(...))` (see the Soft delete example) and `unaudit_table(table)` in `downgrade()`.
+  - `id_column`: the table's UUID key (`doctor_profiles` uses `user_id`).
+  - `subject_column`: the column holding the user the row is about (`id` for `users`, `user_id` for profiles and tokens, the patient column for clinical tables). Use `None` for reference data.
+  - `redact`: secret columns. They still show as changed, but their values are stored as `"[redacted]"`. Consider redacting free-text clinical notes too.
+  - Integration tests fail if:
+    - a soft-deletable table has no `<table>_audit` trigger;
+    - `id_column` or `subject_column` doesn't exist or isn't a UUID. The trigger casts them, so a wrong one would make every write to the table fail;
+    - a column whose name suggests a secret isn't redacted. That covers `password`, `passcode`, `secret`, `token`, `*_hash`, `*_key`, `apikey`, `otp`, `pin`, `salt`, and `seed`.
+- **Actor and request ID.** The trigger reads the transaction-local settings `recliniq.actor_id` and `recliniq.request_id`.
+  - An `after_begin` session listener (`app/infrastructure/audit/context.py`) sets them from the request context variables.
+  - `CurrentUserDep` binds the signed-in user through `AuditContext.bind_actor`. Every authenticated route is therefore attributed automatically.
+  - Flows without a bearer token bind the user once the request has proved who it is: a correct password (`Login`), a valid refresh token (`RefreshSession`, `Logout`), or a valid emailed link (`ConfirmEmail`, `ResetPassword`). A new flow like this should take an `AuditContext` and do the same.
+  - Requests that prove no identity record a null actor. That includes sign-up, forgot-password, resend, and a replayed refresh token (whoever replays it may not be its owner). Scripts and migrations also record a null actor. A soft delete with no bound actor falls back to `deleted_by`.
+  - API integration tests share one transaction across requests, so `tests/integration/conftest.py` re-binds the request ID and clears the actor at the start of each request, as a fresh transaction does in production.
+- **Views must be recorded explicitly.** Any read of a patient's medical record or attachment must call `AuditRecorder.record_view(actor_id=, entity_type=, entity_id=, subject_id=)` (`AuditRecorderDep`). The entry commits with the request.
+- **Append-only.** Triggers reject `UPDATE`, `DELETE`, and `TRUNCATE` on `audit_logs`, and the `recliniq.allow_hard_delete` override does not apply. The table is exempt from soft delete because entries are never deleted. Changing history takes a reviewed migration.
+- **Admin search:** `GET /api/v1/admin/audit-logs` (admin role only, via `AdminUserDep`/`require_role` in `security.py`).
+  - Filters: `actor_id`, `subject_id`, `entity_type`, `action`, `occurred_from` (inclusive), `occurred_to` (exclusive, timezone-aware).
+  - Paging: `limit` (≤ 200) and `offset` (≤ 10,000; narrow the filters to go deeper), newest first, with `has_more` in the response.
+  - No flow creates admins yet. Locally, promote a user with `docker compose exec db psql -U recliniq -c "UPDATE users SET role = 'admin' WHERE email = 'you@example.com'"`.

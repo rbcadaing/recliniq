@@ -1,0 +1,209 @@
+"""audit trail
+
+Append-only audit log (US-00.3). The ``audit_row_change()`` trigger records every insert and
+update of an audited table, including bulk and raw SQL writes, in the same transaction.
+``prevent_audit_log_change()`` makes ``audit_logs`` append-only, with no override. Every
+soft-deletable table must be audited; later migrations use ``migration_helpers.audit_table``.
+
+Revision ID: c59ced28dd13
+Revises: ade59dd0fb58
+Create Date: 2026-11-29 23:59:52.363848
+
+"""
+
+from typing import Sequence, Union
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects import postgresql
+
+from app.infrastructure.db.migration_helpers import audit_table, unaudit_table
+
+# revision identifiers, used by Alembic.
+revision: str = "c59ced28dd13"
+down_revision: Union[str, Sequence[str], None] = "ade59dd0fb58"
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+# Trigger arguments: entity id column, subject column ('' for none), then redacted columns.
+# Bookkeeping timestamps are left out of the diff; an update that changes nothing else is not
+# recorded. The actor and request ID come from transaction-local settings bound by the app
+# (app/infrastructure/audit/context.py); a soft delete without a bound actor falls back to
+# deleted_by.
+CREATE_AUDIT_FUNCTION = """
+CREATE OR REPLACE FUNCTION audit_row_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    id_column text := TG_ARGV[0];
+    subject_column text := NULLIF(TG_ARGV[1], '');
+    redacted text[] := '{}';
+    old_row jsonb := '{}';
+    new_row jsonb := to_jsonb(NEW) - 'created_at' - 'updated_at';
+    changes jsonb := '{}';
+    column_name text;
+    old_value jsonb;
+    new_value jsonb;
+    audit_action text;
+    actor uuid := NULLIF(current_setting('recliniq.actor_id', true), '')::uuid;
+BEGIN
+    FOR i IN 2 .. TG_NARGS - 1 LOOP
+        redacted := redacted || TG_ARGV[i];
+    END LOOP;
+
+    IF TG_OP = 'INSERT' THEN
+        audit_action := 'create';
+    ELSE
+        old_row := to_jsonb(OLD) - 'created_at' - 'updated_at';
+        IF old_row ->> 'deleted_at' IS NULL AND new_row ->> 'deleted_at' IS NOT NULL THEN
+            audit_action := 'soft_delete';
+        ELSIF old_row ->> 'deleted_at' IS NOT NULL AND new_row ->> 'deleted_at' IS NULL THEN
+            audit_action := 'restore';
+        ELSE
+            audit_action := 'update';
+        END IF;
+    END IF;
+
+    FOR column_name, new_value IN SELECT key, value FROM jsonb_each(new_row) LOOP
+        old_value := old_row -> column_name;
+        IF TG_OP = 'INSERT' OR old_value IS DISTINCT FROM new_value THEN
+            IF column_name = ANY(redacted) THEN
+                IF old_value IS NOT NULL AND old_value <> 'null' THEN
+                    old_value := to_jsonb('[redacted]'::text);
+                END IF;
+                IF new_value <> 'null' THEN
+                    new_value := to_jsonb('[redacted]'::text);
+                END IF;
+            END IF;
+            changes := changes
+                || jsonb_build_object(column_name, jsonb_build_object('old', old_value, 'new', new_value));
+        END IF;
+    END LOOP;
+
+    IF changes = '{}' THEN
+        RETURN NULL;
+    END IF;
+    IF actor IS NULL AND audit_action = 'soft_delete' THEN
+        actor := (new_row ->> 'deleted_by')::uuid;
+    END IF;
+
+    INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, subject_id, changes, request_id)
+    VALUES (
+        actor,
+        audit_action,
+        TG_TABLE_NAME,
+        (new_row ->> id_column)::uuid,
+        CASE WHEN subject_column IS NULL THEN NULL ELSE (new_row ->> subject_column)::uuid END,
+        changes,
+        NULLIF(current_setting('recliniq.request_id', true), '')
+    );
+    RETURN NULL;
+END;
+$$
+"""
+
+# No maintenance override: changing history takes a migration that drops these triggers.
+CREATE_APPEND_ONLY_FUNCTION = """
+CREATE OR REPLACE FUNCTION prevent_audit_log_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'audit_logs is append-only; % is not allowed.', TG_OP
+        USING ERRCODE = 'restrict_violation';
+END;
+$$
+"""
+
+APPEND_ONLY_TRIGGERS = (
+    'CREATE TRIGGER "audit_logs_append_only" BEFORE UPDATE OR DELETE ON "audit_logs" '
+    "FOR EACH ROW EXECUTE FUNCTION prevent_audit_log_change()",
+    'CREATE TRIGGER "audit_logs_no_truncate" BEFORE TRUNCATE ON "audit_logs" '
+    "FOR EACH STATEMENT EXECUTE FUNCTION prevent_audit_log_change()",
+)
+
+# table -> (id column, subject column, redacted columns)
+AUDITED_TABLES: dict[str, tuple[str, str | None, tuple[str, ...]]] = {
+    "users": ("id", "id", ("password_hash",)),
+    "doctor_profiles": ("user_id", "user_id", ()),
+    "specializations": ("id", None, ()),
+    "email_verification_tokens": ("id", "user_id", ("token_hash",)),
+    "password_reset_tokens": ("id", "user_id", ("token_hash",)),
+    "refresh_tokens": ("id", "user_id", ("token_hash",)),
+}
+
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    op.create_table(
+        "audit_logs",
+        sa.Column("id", sa.Uuid(), server_default=sa.text("gen_random_uuid()"), nullable=False),
+        sa.Column(
+            "occurred_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("clock_timestamp()"),
+            nullable=False,
+        ),
+        sa.Column("actor_id", sa.Uuid(), nullable=True),
+        sa.Column("action", sa.Text(), nullable=False),
+        sa.Column("entity_type", sa.Text(), nullable=False),
+        sa.Column("entity_id", sa.Uuid(), nullable=False),
+        sa.Column("subject_id", sa.Uuid(), nullable=True),
+        sa.Column(
+            "changes",
+            postgresql.JSONB(astext_type=sa.Text()),
+            server_default=sa.text("'{}'::jsonb"),
+            nullable=False,
+        ),
+        sa.Column("request_id", sa.Text(), nullable=True),
+        sa.CheckConstraint(
+            "action IN ('create', 'update', 'soft_delete', 'restore', 'view')",
+            name=op.f("ck_audit_logs_action_valid"),
+        ),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_audit_logs")),
+    )
+    op.create_index(
+        "ix_audit_logs_actor_occurred",
+        "audit_logs",
+        ["actor_id", sa.literal_column("occurred_at DESC")],
+        unique=False,
+    )
+    op.create_index(
+        "ix_audit_logs_entity_occurred",
+        "audit_logs",
+        ["entity_type", "entity_id", sa.literal_column("occurred_at DESC")],
+        unique=False,
+    )
+    op.create_index(
+        "ix_audit_logs_occurred_at",
+        "audit_logs",
+        [sa.literal_column("occurred_at DESC")],
+        unique=False,
+    )
+    op.create_index(
+        "ix_audit_logs_subject_occurred",
+        "audit_logs",
+        ["subject_id", sa.literal_column("occurred_at DESC")],
+        unique=False,
+    )
+    # ### end Alembic commands ###
+    op.execute(CREATE_APPEND_ONLY_FUNCTION)
+    for statement in APPEND_ONLY_TRIGGERS:
+        op.execute(statement)
+    op.execute(CREATE_AUDIT_FUNCTION)
+    for table, (id_column, subject_column, redact) in AUDITED_TABLES.items():
+        audit_table(table, id_column=id_column, subject_column=subject_column, redact=redact)
+
+
+def downgrade() -> None:
+    """Downgrade schema."""
+    for table in AUDITED_TABLES:
+        unaudit_table(table)
+    op.execute("DROP FUNCTION IF EXISTS audit_row_change()")
+    # Dropping the table drops its append-only triggers.
+    # ### commands auto generated by Alembic - please adjust! ###
+    op.drop_index("ix_audit_logs_subject_occurred", table_name="audit_logs")
+    op.drop_index("ix_audit_logs_occurred_at", table_name="audit_logs")
+    op.drop_index("ix_audit_logs_entity_occurred", table_name="audit_logs")
+    op.drop_index("ix_audit_logs_actor_occurred", table_name="audit_logs")
+    op.drop_table("audit_logs")
+    # ### end Alembic commands ###
+    op.execute("DROP FUNCTION IF EXISTS prevent_audit_log_change()")

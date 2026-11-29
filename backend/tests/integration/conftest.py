@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engin
 
 from alembic import command
 from app.core.config import load_settings
+from app.core.middleware import request_id_ctx
 from app.infrastructure.accounts.mailer import InMemoryMailer
 from app.main import create_app
 from app.presentation.dependencies import get_clock, get_mailer, get_session
@@ -129,6 +130,16 @@ async def api(
     clean_rate_limits: None,
 ) -> AsyncIterator[Callable[..., AsyncClient]]:
     async def shared_session() -> AsyncIterator[AsyncSession]:
+        # Every request shares one transaction here, so the after_begin listener only fires
+        # for the first one. Re-bind the audit context per request, as a fresh transaction
+        # does in production: this request's ID and no actor until authentication binds one.
+        await db_session.execute(
+            text(
+                "SELECT set_config('recliniq.request_id', :request_id, true), "
+                "set_config('recliniq.actor_id', '', true)"
+            ),
+            {"request_id": request_id_ctx.get() or ""},
+        )
         yield db_session
 
     integration_app.dependency_overrides[get_session] = shared_session

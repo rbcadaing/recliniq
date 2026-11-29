@@ -59,7 +59,7 @@ ruff runs with the rule set in `backend/pyproject.toml`, including the `S` (Band
 ### Hard-delete ban
 `tests/unit/test_no_hard_deletes.py` scans `app/` and `alembic/versions/` and fails on SQLAlchemy `delete()`, `session.delete(...)`, `query(...).delete()`, or a raw `DELETE FROM` string. Records are removed with `SoftDeleteRepository.soft_delete()` (see `backend/README.md` → Soft delete).
 
-The only exemption is a table in `SOFT_DELETE_EXEMPT_TABLES` (today: `rate_limit_counters`). Mark the line, or the line directly above it, with a reason:
+The only exemption is a table in `SOFT_DELETE_EXEMPT_TABLES` (today: `rate_limit_counters`; `audit_logs` is also exempt but can never be deleted at all). Mark the line, or the line directly above it, with a reason:
 
 ```python
 # hard-delete-ok: rate_limit_counters is exempt from soft delete (expired windows)
@@ -71,12 +71,20 @@ A marker without a reason, or one left behind after its delete was removed, also
 ### Migrations
 CI applies all migrations, runs `alembic check` (fails if a model change has no migration), then downgrades to base and upgrades again. The integration tests additionally check for a single head.
 
-**Fixing a failure:** `uv run alembic revision --autogenerate -m "describe change"`, review the generated file (remember `protect_from_hard_delete(table)` for new tables), and make sure `downgrade()` reverses `upgrade()` exactly.
+**Fixing a failure:** `uv run alembic revision --autogenerate -m "describe change"`, review the generated file (remember `protect_from_hard_delete(table)` and `audit_table(table, ...)` for new tables), and make sure `downgrade()` reverses `upgrade()` exactly.
 
 ### Tests and coverage
 The backend job runs unit and integration tests against PostgreSQL 16 and fails below **80%** line coverage of `app/`. Baseline when the gate was introduced: **97%**. The threshold is set on the CI command line (not in `pyproject.toml`) because a local run without `TEST_DATABASE_URL` skips the integration tests and would read low.
 
 **Fixing a failure:** run the coverage command above and add tests for the lines listed under `Missing`. Don't lower the threshold to get a pull request through.
+
+### Audit trail guards
+Two integration tests in `tests/integration/test_audit_capture.py` check the migrated database (see `backend/README.md` → Audit trail):
+- `test_every_soft_deletable_table_is_audited` fails with `call audit_table() in the migration for: [...]` when a soft-deletable table has no `<table>_audit` trigger. **Fix:** call `audit_table(table, subject_column=..., redact=...)` in the migration that creates the table, and `unaudit_table(table)` in its `downgrade()`.
+- `test_every_secret_column_is_redacted` fails with `pass these columns in audit_table(redact=...): ['table.column']` when an audited column whose name suggests a secret is not redacted. The pattern is `SECRET_COLUMN` in that file: `password`, `passcode`, `secret`, `token`, `*_hash`, `*_key`, `apikey`, `otp`, `pin`, `salt`, `seed`. **Fix:** in a new migration, call `unaudit_table(table)`, then `audit_table(...)` again with the column added to `redact`.
+- `test_every_audit_trigger_uses_uuid_key_columns` fails with `audit_table() id_column/subject_column must be UUID columns: ['table.column (id_column)']` when a trigger names a column that doesn't exist or isn't a UUID. A trigger like that makes every write to the table fail. **Fix:** pass the table's real UUID key as `id_column` (for example `user_id` for `doctor_profiles`), and a UUID column or `None` as `subject_column`.
+
+Tests that try to `UPDATE`, `DELETE`, or `TRUNCATE` `audit_logs` fail with `audit_logs is append-only`. That is intended: entries can't be changed, not even in tests.
 
 ## API contract
 
