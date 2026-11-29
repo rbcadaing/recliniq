@@ -25,6 +25,8 @@ SOFT_DELETE_EXEMPT_TABLES: frozenset[str] = frozenset(
     {
         # Short-lived operational counters (hashed keys, no business meaning) that must be purged.
         "rate_limit_counters",
+        # Append-only audit log: entries are never deleted at all, not even softly.
+        "audit_logs",
     }
 )
 

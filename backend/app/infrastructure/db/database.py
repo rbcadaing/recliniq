@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from app.infrastructure.audit import context  # noqa: F401  (binds request/actor for audit triggers)
 from app.infrastructure.db import soft_delete  # noqa: F401  (registers session-wide listeners)
 
 

@@ -14,6 +14,24 @@ export interface components {
       middle_name: string | null
       role: components['schemas']['Role']
     }
+    AuditAction: "create" | "update" | "soft_delete" | "restore" | "view"
+    AuditEntryResponse: {
+      action: components['schemas']['AuditAction']
+      actor_id: string | null
+      changes: Record<string, components['schemas']['FieldChangeResponse']>
+      entity_id: string
+      entity_type: string
+      id: string
+      occurred_at: string
+      request_id: string | null
+      subject_id: string | null
+    }
+    AuditLogPageResponse: {
+      has_more: boolean
+      items: components['schemas']['AuditEntryResponse'][]
+      limit: number
+      offset: number
+    }
     ConfirmRequest: {
       token: string
     }
@@ -40,6 +58,10 @@ export interface components {
     }
     ErrorEnvelope: {
       error: components['schemas']['ErrorBody']
+    }
+    FieldChangeResponse: {
+      new: unknown
+      old: unknown
     }
     LicenseStatus: "pending" | "approved" | "rejected"
     LivenessResponse: {

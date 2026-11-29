@@ -66,7 +66,13 @@ Key conventions:
   - `session.delete()` and bulk `delete()` raise `HardDeleteForbiddenError`. Use `SoftDeleteRepository.soft_delete()` / `restore()` instead.
   - `tests/unit/test_no_hard_deletes.py` statically bans `delete()`, `session.delete()`, and raw `DELETE FROM` in `app/` and migrations; an exempt-table delete needs `# hard-delete-ok: <reason>` on or above the line.
   - Use `soft_unique_index(...)` instead of `unique=True` on soft-deletable tables.
-  - `rate_limit_counters` is the one exempt table (`SOFT_DELETE_EXEMPT_TABLES`).
+  - `rate_limit_counters` and the append-only `audit_logs` are the exempt tables (`SOFT_DELETE_EXEMPT_TABLES`).
+- **Audit trail** (details: `backend/README.md` → Audit trail):
+  - Writes are audited by DB triggers. Every soft-deletable table's migration must also call `audit_table(table, subject_column=..., redact=(...))`. Tests fail on a missing trigger, a non-UUID `id_column`/`subject_column`, or an unredacted secret-looking column (`SECRET_COLUMN` in `test_audit_capture.py`).
+  - Routes without a bearer token bind the user via `AuditContext.bind_actor` once the request proves identity (password, refresh token, emailed link).
+  - Reads of medical records or attachments must call `AuditRecorder.record_view(...)` (`AuditRecorderDep`).
+  - `audit_logs` is append-only, enforced in the DB.
+  - Admin-only routes use `AdminUserDep` / `require_role(...)` from `security.py`.
 - **Accounts feature is the ports-and-adapters template** (`backend/README.md` → Accounts):
   - Domain dataclasses are separate from ORM models; protocols live in `application/accounts/ports.py`; adapters in `infrastructure/accounts/`; wiring in `presentation/dependencies.py`.
   - Services return emails to send, and routes deliver them via `BackgroundTasks`.

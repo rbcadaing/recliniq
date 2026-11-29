@@ -28,6 +28,8 @@ from app.application.accounts.sessions import (
     ResetPassword,
     SessionSettings,
 )
+from app.application.audit.ports import AuditContext, AuditRecorder
+from app.application.audit.services import ListAuditLogs
 from app.application.health.service import DatabaseHealthCheck, HealthService
 from app.core.config import Settings
 from app.infrastructure.accounts.hasher import Argon2PasswordHasher
@@ -41,6 +43,8 @@ from app.infrastructure.accounts.repositories import (
     SqlUserRepository,
     SqlVerificationTokenRepository,
 )
+from app.infrastructure.audit.context import SqlAuditContext
+from app.infrastructure.audit.repositories import SqlAuditLogReader, SqlAuditRecorder
 from app.infrastructure.clock import SystemClock
 from app.infrastructure.db.database import Database, SqlDatabaseHealthCheck
 
@@ -134,11 +138,32 @@ def get_user_repository(
     return SqlUserRepository(session)
 
 
+# --- Audit trail (US-00.3) --------------------------------------------------------------
+
+
+def get_audit_context(session: SessionDep) -> AuditContext:
+    return SqlAuditContext(session)
+
+
+def get_audit_recorder(session: SessionDep) -> AuditRecorder:
+    return SqlAuditRecorder(session)
+
+
+def get_list_audit_logs(session: SessionDep) -> ListAuditLogs:
+    return ListAuditLogs(SqlAuditLogReader(session))
+
+
+AuditContextDep = Annotated[AuditContext, Depends(get_audit_context)]
+AuditRecorderDep = Annotated[AuditRecorder, Depends(get_audit_recorder)]
+ListAuditLogsDep = Annotated[ListAuditLogs, Depends(get_list_audit_logs)]
+
+
 def _account_ports(
     session: Annotated[AsyncSession, Depends(get_session)],
     limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     clock: Annotated[Clock, Depends(get_clock)],
     settings: Annotated[AccountSettings, Depends(get_account_settings)],
+    audit: AuditContextDep,
 ) -> dict[str, Any]:
     return {
         "users": SqlUserRepository(session),
@@ -146,6 +171,7 @@ def _account_ports(
         "limiter": limiter,
         "clock": clock,
         "settings": settings,
+        "audit": audit,
     }
 
 
@@ -219,6 +245,7 @@ def get_login(
     limiter: RateLimiterDep,
     clock: ClockDep,
     settings: SessionSettingsDep,
+    audit: AuditContextDep,
 ) -> Login:
     return Login(
         hasher=Argon2PasswordHasher(),
@@ -228,11 +255,16 @@ def get_login(
         issuer=issuer,
         clock=clock,
         settings=settings,
+        audit=audit,
     )
 
 
 def get_refresh_session(
-    session: SessionDep, issuer: TokenIssuerDep, clock: ClockDep, settings: SessionSettingsDep
+    session: SessionDep,
+    issuer: TokenIssuerDep,
+    clock: ClockDep,
+    settings: SessionSettingsDep,
+    audit: AuditContextDep,
 ) -> RefreshSession:
     return RefreshSession(
         users=SqlUserRepository(session),
@@ -240,11 +272,12 @@ def get_refresh_session(
         issuer=issuer,
         clock=clock,
         settings=settings,
+        audit=audit,
     )
 
 
-def get_logout(session: SessionDep, clock: ClockDep) -> Logout:
-    return Logout(refresh_tokens=SqlRefreshTokenRepository(session), clock=clock)
+def get_logout(session: SessionDep, clock: ClockDep, audit: AuditContextDep) -> Logout:
+    return Logout(refresh_tokens=SqlRefreshTokenRepository(session), clock=clock, audit=audit)
 
 
 def get_request_password_reset(
@@ -259,13 +292,16 @@ def get_request_password_reset(
     )
 
 
-def get_reset_password(session: SessionDep, clock: ClockDep) -> ResetPassword:
+def get_reset_password(
+    session: SessionDep, clock: ClockDep, audit: AuditContextDep
+) -> ResetPassword:
     return ResetPassword(
         users=SqlUserRepository(session),
         reset_tokens=SqlPasswordResetTokenRepository(session),
         refresh_tokens=SqlRefreshTokenRepository(session),
         hasher=Argon2PasswordHasher(),
         clock=clock,
+        audit=audit,
     )
 
 

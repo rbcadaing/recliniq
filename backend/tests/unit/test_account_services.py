@@ -118,6 +118,16 @@ class FakeLimiter:
         return RateLimitDecision(allowed=True)
 
 
+class FakeAudit:
+    """Records the actors bound for the audit trail."""
+
+    def __init__(self) -> None:
+        self.actors: list[uuid.UUID] = []
+
+    async def bind_actor(self, user_id: uuid.UUID) -> None:
+        self.actors.append(user_id)
+
+
 class FakeClock:
     def __init__(self) -> None:
         self.current = NOW
@@ -133,12 +143,14 @@ class World:
         self.hasher = FakeHasher()
         self.limiter = FakeLimiter()
         self.clock = FakeClock()
+        self.audit = FakeAudit()
         common = {
             "users": self.users,
             "tokens": self.tokens,
             "limiter": self.limiter,
             "clock": self.clock,
             "settings": SETTINGS,
+            "audit": self.audit,
         }
         self.sign_up = SignUpDoctor(
             specializations=FakeSpecializations(), hasher=self.hasher, **common
@@ -292,6 +304,7 @@ async def test_confirm_valid_token_verifies_once(world: World) -> None:
 
     (user,) = world.users.users.values()
     assert user.email_verified_at == NOW + timedelta(hours=1)
+    assert world.audit.actors == [user.id]  # the emailed link proved the actor
     with pytest.raises(InvalidTokenError):
         await world.confirm(token)
 
@@ -305,6 +318,7 @@ async def test_confirm_expired_token(world: World) -> None:
 
     (user,) = world.users.users.values()
     assert user.email_verified_at is None
+    assert world.audit.actors == []
 
 
 async def test_confirm_unknown_token(world: World) -> None:

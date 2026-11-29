@@ -36,7 +36,14 @@ from app.domain.errors import (
     RateLimitedError,
     TokenExpiredError,
 )
-from tests.unit.test_account_services import NOW, FakeClock, FakeLimiter, FakeTokens, FakeUsers
+from tests.unit.test_account_services import (
+    NOW,
+    FakeAudit,
+    FakeClock,
+    FakeLimiter,
+    FakeTokens,
+    FakeUsers,
+)
 
 PASSWORD = "correct horse battery staple"
 SETTINGS = SessionSettings(
@@ -119,16 +126,18 @@ class World:
         self.hasher = Hasher()
         self.limiter = FakeLimiter()
         self.clock = FakeClock()
+        self.audit = FakeAudit()
         session = {
             "users": self.users,
             "refresh_tokens": self.refresh_tokens,
             "issuer": Issuer(),
             "clock": self.clock,
             "settings": SETTINGS,
+            "audit": self.audit,
         }
         self.login = Login(hasher=self.hasher, limiter=self.limiter, **session)  # type: ignore[arg-type]
         self.refresh = RefreshSession(**session)  # type: ignore[arg-type]
-        self.logout = Logout(refresh_tokens=self.refresh_tokens, clock=self.clock)
+        self.logout = Logout(refresh_tokens=self.refresh_tokens, clock=self.clock, audit=self.audit)
         self.forgot = RequestPasswordReset(
             users=self.users,
             reset_tokens=self.reset_tokens,
@@ -142,6 +151,7 @@ class World:
             refresh_tokens=self.refresh_tokens,
             hasher=self.hasher,
             clock=self.clock,
+            audit=self.audit,
         )
 
     def add_user(
@@ -187,6 +197,7 @@ async def test_login_issues_session(world: World) -> None:
     assert session.refresh_expires_in == 30 * 24 * 3600
     (stored,) = world.refresh_tokens.tokens
     assert stored.token_hash == hash_token(session.refresh_token) != session.refresh_token
+    assert world.audit.actors == [user.id]  # the password proved the actor
 
 
 async def test_wrong_password_and_unknown_email_look_the_same(world: World) -> None:
@@ -198,6 +209,7 @@ async def test_wrong_password_and_unknown_email_look_the_same(world: World) -> N
             await world.login(email, password, client_ip="1.1.1.1")
         assert world.hasher.verifies == before + 1  # one verify on both paths
     assert world.refresh_tokens.tokens == []
+    assert world.audit.actors == []
 
 
 async def test_unverified_email_only_revealed_with_correct_password(world: World) -> None:
@@ -208,6 +220,7 @@ async def test_unverified_email_only_revealed_with_correct_password(world: World
     with pytest.raises(EmailNotVerifiedError):
         await world.login("doc@example.com", PASSWORD, client_ip="1.1.1.1")
     assert world.refresh_tokens.tokens == []
+    assert world.audit.actors == []
 
 
 async def test_pending_doctor_can_log_in(world: World) -> None:
@@ -241,7 +254,7 @@ async def test_outdated_hash_is_upgraded_on_login(world: World) -> None:
 
 
 async def test_refresh_rotates_within_family_keeping_expiry(world: World) -> None:
-    world.add_user()
+    user = world.add_user()
     first = await world.login("doc@example.com", PASSWORD, client_ip="1.1.1.1")
     world.clock.current = NOW + timedelta(days=1)
 
@@ -253,6 +266,7 @@ async def test_refresh_rotates_within_family_keeping_expiry(world: World) -> Non
     assert new.family_id == old.family_id
     assert new.expires_at == old.expires_at  # absolute expiry, no sliding
     assert second.refresh_expires_in == 29 * 24 * 3600
+    assert world.audit.actors == [user.id, user.id]  # login, then the valid refresh token
 
 
 async def test_reuse_revokes_whole_family(world: World) -> None:
@@ -261,9 +275,12 @@ async def test_reuse_revokes_whole_family(world: World) -> None:
     second = await world.refresh(first.refresh_token)
     assert isinstance(second, IssuedSession)
 
+    actors_before_replay = list(world.audit.actors)
+
     replay = await world.refresh(first.refresh_token)
 
     assert replay == RefreshRejected(reuse_detected=True)
+    assert world.audit.actors == actors_before_replay  # a replayed token proves nobody
     assert all(t.revoked_at is not None for t in world.refresh_tokens.tokens)
     assert isinstance(await world.refresh(second.refresh_token), RefreshRejected)
 
@@ -283,10 +300,12 @@ async def test_expired_unknown_and_deleted_user_tokens_rejected(world: World) ->
 
 
 async def test_logout_revokes_family_and_is_idempotent(world: World) -> None:
-    world.add_user()
+    user = world.add_user()
     session = await world.login("doc@example.com", PASSWORD, client_ip="1.1.1.1")
+    world.audit.actors.clear()
 
     await world.logout(session.refresh_token)
+    assert world.audit.actors == [user.id]
     await world.logout(session.refresh_token)
     await world.logout("never-issued")
 
@@ -329,9 +348,11 @@ async def test_reset_changes_password_signs_out_and_verifies(world: World) -> No
     session = await world.login("doc@example.com", PASSWORD, client_ip="1.1.1.1")
     world.users.users[user.id].email_verified_at = None  # ...then treat as unverified
     token = reset_token(await world.forgot("doc@example.com", client_ip="1.1.1.1"))
+    world.audit.actors.clear()
 
     await world.reset(token, "brand new passphrase here")
 
+    assert world.audit.actors == [user.id]  # the emailed link proved the actor
     stored = world.users.users[user.id]
     assert stored.password_hash == "v2:brand new passphrase here"
     assert stored.email_verified_at == NOW
@@ -350,6 +371,7 @@ async def test_reset_with_expired_or_unknown_token(world: World) -> None:
     with pytest.raises(InvalidTokenError):
         await world.reset("never-issued", "brand new passphrase here")
     assert world.users.users[user.id].password_hash == f"v2:{PASSWORD}"
+    assert world.audit.actors == []
 
 
 async def test_reset_rejects_email_as_password_without_using_token(world: World) -> None:
